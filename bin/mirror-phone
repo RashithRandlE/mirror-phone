@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Locate scrcpy and adb dynamically (works with PATH or ~/.local/opt/scrcpy*)
+SCRCPY="$(command -v scrcpy || find "$HOME/.local/opt" -maxdepth 2 -type f -name scrcpy 2>/dev/null | head -n 1 || true)"
+if [ -z "$SCRCPY" ]; then
+    zenity --error \
+        --title="Mirror Phone" \
+        --text="<b>scrcpy</b> was not found.\n\nInstall scrcpy (and add it to your PATH or ~/.local/opt/) and try again." \
+        --width=420 2>/dev/null || echo "Error: scrcpy not found" >&2
+    exit 1
+fi
+
+SCRCPY_DIR="$(dirname "$(readlink -f "$SCRCPY")")"
+ADB="$(command -v adb || ( [ -x "$SCRCPY_DIR/adb" ] && echo "$SCRCPY_DIR/adb" ) || true)"
+if [ -z "$ADB" ]; then
+    zenity --error \
+        --title="Mirror Phone" \
+        --text="<b>adb</b> was not found.\n\nInstall android-tools / adb and try again." \
+        --width=420 2>/dev/null || echo "Error: adb not found" >&2
+    exit 1
+fi
+
+ICON="phone"
+[ -f "$SCRCPY_DIR/scrcpy.png" ] && ICON="$SCRCPY_DIR/scrcpy.png"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mirror-phone"
+LAST_FILE="$CONFIG_DIR/last_target"
+SETTINGS_FILE="$CONFIG_DIR/settings.env"
+DEFAULT_TARGET="192.168.1.100:5555"
+
+mkdir -p "$CONFIG_DIR"
+
+# Defaults tuned for smooth wireless mirroring on Linux (GNOME/Wayland)
+MAX_SIZE="1024"
+BIT_RATE="2M"
+MAX_FPS="60"
+AUDIO="false"
+STAY_AWAKE="true"
+TURN_SCREEN_OFF="false"
+VIDEO_BUFFER="0"
+HWDEC="disabled"
+VIDEO_CODEC="h265"
+
+if [ -f "$SETTINGS_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$SETTINGS_FILE"
+fi
+
+if [ -f "$LAST_FILE" ] && [ -s "$LAST_FILE" ]; then
+    LAST_TARGET="$(tr -d '[:space:]' < "$LAST_FILE")"
+else
+    LAST_TARGET="$DEFAULT_TARGET"
+fi
+LAST_IP="${LAST_TARGET%:*}"
+
+save_settings() {
+    cat > "$SETTINGS_FILE" <<EOF
+MAX_SIZE="$MAX_SIZE"
+BIT_RATE="$BIT_RATE"
+MAX_FPS="$MAX_FPS"
+AUDIO="$AUDIO"
+STAY_AWAKE="$STAY_AWAKE"
+TURN_SCREEN_OFF="$TURN_SCREEN_OFF"
+VIDEO_BUFFER="$VIDEO_BUFFER"
+HWDEC="$HWDEC"
+VIDEO_CODEC="$VIDEO_CODEC"
+EOF
+}
+
+is_device_online() {
+    local target="$1"
+    "$ADB" devices 2>/dev/null | awk -v t="$target" '$1 == t && $2 == "device" { found=1 } END { exit !found }'
+}
+
+find_any_online() {
+    "$ADB" devices 2>/dev/null | awk 'NR > 1 && $2 == "device" { print $1; exit }'
+}
+
+try_connect() {
+    local target="$1"
+    timeout 6 "$ADB" connect "$target" >/dev/null 2>&1 || true
+    if is_device_online "$target"; then
+        printf '%s\n' "$target" > "$LAST_FILE"
+        return 0
+    fi
+    return 1
+}
+
+notify() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -i "$ICON" "Mirror Phone" "$1" 2>/dev/null || true
+    fi
+}
+
+launch_scrcpy() {
+    local serial="$1"
+    local args=(
+        -s "$serial"
+        --video-codec="$VIDEO_CODEC"
+        --video-bit-rate="$BIT_RATE"
+        --max-fps="$MAX_FPS"
+        --video-buffer="$VIDEO_BUFFER"
+        --hwdec="$HWDEC"
+    )
+    if [ "$MAX_SIZE" != "0" ] && [ -n "$MAX_SIZE" ]; then
+        args+=(--max-size="$MAX_SIZE")
+    fi
+    if [ "$AUDIO" = "false" ]; then
+        args+=(--no-audio)
+    fi
+    if [ "$STAY_AWAKE" = "true" ]; then
+        args+=(--stay-awake)
+    fi
+    if [ "$TURN_SCREEN_OFF" = "true" ]; then
+        args+=(--turn-screen-off)
+    fi
+
+    local res_label="$MAX_SIZE"
+    [ "$res_label" = "0" ] && res_label="Native"
+    notify "Mirroring $serial ($res_label, $BIT_RATE, ${MAX_FPS}fps, $VIDEO_CODEC)"
+    exec "$SCRCPY" "${args[@]}"
+}
+
+build_combo() {
+    local current="$1"
+    shift
+    local result="$current"
+    for item in "$@"; do
+        if [ "$item" != "$current" ]; then
+            result="${result}|${item}"
+        fi
+    done
+    printf '%s' "$result"
+}
+
+show_main_window() {
+    local cur_res="Native"
+    [ "$MAX_SIZE" != "0" ] && cur_res="$MAX_SIZE"
+
+    local cur_br="4M (Balanced)"
+    case "$BIT_RATE" in
+        8M) cur_br="8M (High)" ;;
+        4M) cur_br="4M (Balanced)" ;;
+        2M) cur_br="2M (Fast / Low-data)" ;;
+        1M) cur_br="1M (Minimal)" ;;
+    esac
+
+    local cur_buf="0 ms (Lowest Latency)"
+    case "$VIDEO_BUFFER" in
+        0) cur_buf="0 ms (Lowest Latency)" ;;
+        50) cur_buf="50 ms (Smoother)" ;;
+        100) cur_buf="100 ms (Stable)" ;;
+    esac
+
+    local cur_audio="On"
+    [ "$AUDIO" = "false" ] && cur_audio="Off"
+
+    local cur_awake="On"
+    [ "$STAY_AWAKE" = "false" ] && cur_awake="Off"
+
+    local cur_scr="Keep On"
+    [ "$TURN_SCREEN_OFF" = "true" ] && cur_scr="Turn Off"
+
+    local cur_hwdec="Software (Low Lag)"
+    [ "$HWDEC" = "auto" ] && cur_hwdec="Auto (Hardware)"
+
+    local cur_codec="H.265 (Best for 2.4GHz Wi-Fi)"
+    [ "$VIDEO_CODEC" = "h264" ] && cur_codec="H.264 (Standard)"
+
+    local online status_line
+    online="$(find_any_online)"
+    if [ -n "$online" ]; then
+        status_line="Status: Connected ($online)"
+    else
+        status_line="Status: Not connected (last: $LAST_TARGET)"
+    fi
+
+    local res_opts br_opts fps_opts buf_opts audio_opts awake_opts scr_opts hwdec_opts codec_opts
+    res_opts="$(build_combo "$cur_res" "Native" "1280" "1024" "800")"
+    br_opts="$(build_combo "$cur_br" "8M (High)" "4M (Balanced)" "2M (Fast / Low-data)" "1M (Minimal)")"
+    fps_opts="$(build_combo "$MAX_FPS" "60" "30" "15")"
+    buf_opts="$(build_combo "$cur_buf" "0 ms (Lowest Latency)" "50 ms (Smoother)" "100 ms (Stable)")"
+    audio_opts="$(build_combo "$cur_audio" "On" "Off")"
+    awake_opts="$(build_combo "$cur_awake" "On" "Off")"
+    scr_opts="$(build_combo "$cur_scr" "Keep On" "Turn Off")"
+    hwdec_opts="$(build_combo "$cur_hwdec" "Software (Low Lag)" "Auto (Hardware)")"
+    codec_opts="$(build_combo "$cur_codec" "H.265 (Best for 2.4GHz Wi-Fi)" "H.264 (Standard)")"
+
+    local rc=0
+    local out
+    out="$(zenity --forms \
+        --title="Mirror Phone" \
+        --text="<b>$status_line</b>\nAdjust settings below, then click <b>Start Mirror</b>.\n<i>Leave IP:port blank to keep $LAST_TARGET (or type just the port).</i>" \
+        --add-entry="IP:port (blank = $LAST_TARGET)" \
+        --add-combo="Max Resolution" --combo-values="$res_opts" \
+        --add-combo="Bitrate / Quality" --combo-values="$br_opts" \
+        --add-combo="Max FPS" --combo-values="$fps_opts" \
+        --add-combo="Video Buffer (Latency)" --combo-values="$buf_opts" \
+        --add-combo="Audio Forwarding" --combo-values="$audio_opts" \
+        --add-combo="Stay Awake (less unlocking)" --combo-values="$awake_opts" \
+        --add-combo="Phone Screen While Mirroring" --combo-values="$scr_opts" \
+        --add-combo="Video Decoding" --combo-values="$hwdec_opts" \
+        --add-combo="Video Codec" --combo-values="$codec_opts" \
+        --ok-label="Start Mirror" \
+        --cancel-label="Close" \
+        --separator="|" \
+        --width=480 2>/dev/null)" || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        return 1
+    fi
+
+    IFS='|' read -r target_sel res_sel br_sel fps_sel buf_sel audio_sel awake_sel scr_sel hwdec_sel codec_sel <<< "$out"
+
+    case "$res_sel" in
+        Native) MAX_SIZE="0" ;;
+        1280|1024|800) MAX_SIZE="$res_sel" ;;
+    esac
+    case "$br_sel" in
+        "8M"*) BIT_RATE="8M" ;;
+        "4M"*) BIT_RATE="4M" ;;
+        "2M"*) BIT_RATE="2M" ;;
+        "1M"*) BIT_RATE="1M" ;;
+    esac
+    case "$fps_sel" in
+        60|30|15) MAX_FPS="$fps_sel" ;;
+    esac
+    case "$buf_sel" in
+        "0 ms"*) VIDEO_BUFFER="0" ;;
+        "50 ms"*) VIDEO_BUFFER="50" ;;
+        "100 ms"*) VIDEO_BUFFER="100" ;;
+    esac
+    case "$audio_sel" in
+        On) AUDIO="true" ;;
+        Off) AUDIO="false" ;;
+    esac
+    case "$awake_sel" in
+        On) STAY_AWAKE="true" ;;
+        Off) STAY_AWAKE="false" ;;
+    esac
+    case "$scr_sel" in
+        "Keep On") TURN_SCREEN_OFF="false" ;;
+        "Turn Off") TURN_SCREEN_OFF="true" ;;
+    esac
+    case "$hwdec_sel" in
+        "Software"*) HWDEC="disabled" ;;
+        "Auto"*) HWDEC="auto" ;;
+    esac
+    case "$codec_sel" in
+        "H.265"*) VIDEO_CODEC="h265" ;;
+        "H.264"*) VIDEO_CODEC="h264" ;;
+    esac
+
+    target_sel="$(printf '%s' "$target_sel" | tr -d '[:space:]')"
+    if [ -n "$target_sel" ]; then
+        if [[ "$target_sel" =~ ^[0-9]+$ ]]; then
+            LAST_TARGET="${LAST_IP}:${target_sel}"
+        else
+            LAST_TARGET="$target_sel"
+        fi
+        LAST_IP="${LAST_TARGET%:*}"
+        printf '%s\n' "$LAST_TARGET" > "$LAST_FILE"
+    fi
+
+    save_settings
+    return 0
+}
+
+# Main loop: always open the unified settings + Start Mirror window first.
+while true; do
+    show_main_window || exit 0
+
+    if [ "${1:-}" = "--settings" ]; then
+        notify "Settings saved."
+        exit 0
+    fi
+
+    # 1. Already connected via USB or Wi-Fi? Launch immediately.
+    ONLINE="$(find_any_online)"
+    if [ -n "$ONLINE" ]; then
+        case "$ONLINE" in
+            *:*) printf '%s\n' "$ONLINE" > "$LAST_FILE" ;;
+        esac
+        launch_scrcpy "$ONLINE"
+    fi
+
+    # 2. Try selected/saved IP:port.
+    if [ -n "$LAST_TARGET" ] && try_connect "$LAST_TARGET"; then
+        launch_scrcpy "$LAST_TARGET"
+    fi
+
+    # 3. Try mDNS auto-discovery as a fallback.
+    MDNS_TARGET="$("$ADB" mdns services 2>/dev/null | awk '/_adb-tls-connect\._tcp/ { print $3; exit }' || true)"
+    if [ -n "$MDNS_TARGET" ] && try_connect "$MDNS_TARGET"; then
+        launch_scrcpy "$MDNS_TARGET"
+    fi
+
+    zenity --error \
+        --title="Mirror Phone" \
+        --text="Could not connect to <b>${LAST_TARGET}</b>.\n\nMake sure:\n• Wireless debugging is turned ON on your phone\n• Both devices are on the same Wi-Fi\n• The port matches what's shown on the phone" \
+        --width=400 2>/dev/null || true
+done

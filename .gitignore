@@ -1,0 +1,6 @@
+# Local config & temp files
+settings.env
+last_target
+*.log
+*.tmp
+.DS_Store

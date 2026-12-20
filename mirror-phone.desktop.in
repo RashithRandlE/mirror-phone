@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Mirror Phone
+GenericName=Android Screen Mirror
+Comment=Wirelessly mirror and control your Android phone with scrcpy
+Exec=@EXEC_PATH@
+Icon=@ICON@
+Terminal=false
+Categories=Utility;
+Keywords=phone;android;mirror;scrcpy;adb;screen;
+StartupNotify=true
+Actions=Settings;
+
+[Desktop Action Settings]
+Name=Mirror Phone Settings
+Exec=@EXEC_PATH@ --settings
